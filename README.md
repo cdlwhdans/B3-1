@@ -21,28 +21,22 @@ Terraform을 사용해 AWS 서울 리전에 웹 서비스 인프라를 구축한
 
 ## 3. 아키텍처
 
-```mermaid
-flowchart TB
-    U[외부 사용자 HTTP 80] --> IGW
-    A[교육장 PC SSH 22] --> IGW
-    subgraph AWS["AWS 서울 리전"]
-        subgraph VPC["VPC 10.0.0.0/16"]
-            IGW[Internet Gateway]
-            RT["Route Table: 0.0.0.0/0 → IGW"]
-            RT --- IGW
-            subgraph SUB["Public Subnet 10.0.1.0/24"]
-                subgraph SG["Security Group: HTTP 전체 / SSH 지정 IP"]
-                    EC2["EC2 t3.micro / Ubuntu 24.04 / Nginx"]
-                end
-                EBS["EBS gp3 8 GiB"] --- EC2
-            end
-            RT -. 서브넷 연결 .-> SUB
-            IGW --> EC2
-        end
-    end
-```
+![AWS 네트워크 구성 및 트래픽 흐름](docs/architecture.png)
 
-라우트 테이블은 서브넷에 적용되는 라우팅 규칙이며 독립적인 중계 서버가 아니다. 보안 그룹은 EC2의 네트워크 인터페이스에 적용된다.
+### 트래픽 흐름
+
+외부 사용자는 EC2의 퍼블릭 IPv4 주소로 HTTP(80) 요청을 보낸다. 인터넷 게이트웨이(IGW)를 통해 VPC와 퍼블릭 서브넷의 EC2에 도달하며, 보안 그룹에서 허용한 요청을 Nginx가 처리한다. 관리자 SSH(22) 접속도 같은 인터넷 경로를 사용하지만 지정 IP에서만 허용한다.
+
+| 구성 요소 | 역할 |
+| --- | --- |
+| VPC (`10.0.0.0/16`) | 격리된 가상 네트워크와 사설 IPv4 범위 제공 |
+| Public Subnet (`10.0.1.0/24`) | EC2가 배치되는 VPC 내부 네트워크 |
+| Internet Gateway | VPC와 인터넷 연결, 퍼블릭 IPv4와 사설 IPv4 간 매핑 지원 |
+| Route Table | 연결된 서브넷의 목적지별 트래픽 경로 지정 |
+| Security Group | EC2 네트워크 인터페이스에 적용되는 접근 제어 |
+| EC2 / Nginx | HTTP 요청 처리 및 웹 페이지 반환 |
+
+`10.0.0.0/16 → local`은 VPC 내부 통신에 사용한다. `0.0.0.0/0 → IGW`는 더 구체적인 경로가 없는 IPv4 목적지로 향하는 패킷을 인터넷 게이트웨이로 전달한다. 이 라우트 테이블을 퍼블릭 서브넷에 연결하여 EC2의 외부 요청과 응답이 인터넷을 통해 전달될 수 있도록 했다. EC2 자체의 퍼블릭 IPv4 할당과 보안 그룹 허용도 함께 필요하다. 라우트 테이블은 독립적인 중계 서버가 아니라 서브넷에 적용되는 경로 규칙이다.
 
 ## 4. 디렉터리 구조
 
@@ -59,6 +53,7 @@ B3-1/
 │   ├── ec2.tf
 │   └── outputs.tf
 └── docs/
+    ├── architecture.png
     ├── images/
     ├── cleanup-checklist.md
     └── troubleshooting.md
@@ -76,13 +71,35 @@ B3-1/
 | terraform.tfvars (로컬) | SSH를 허용할 실제 공인 IP 입력 |
 | terraform.tfstate (로컬) | Terraform이 관리하는 AWS 리소스 상태 기록 |
 
-## 5. 보안 설정
+## 5. 보안 및 리소스 관리
 
-- 과제용 `B3-1-Terraform-Role`에 `B3-1-Terraform-Policy`를 연결하고 AWS CLI로 역할 전환을 확인했다.
-- IAM 정책은 서울 리전, 과제 태그, t3.micro, IMDSv2 등의 조건을 사용한다. EC2 생성 오류 해결을 위해 실습 AMI ARN을 명시적으로 허용했다.
-- HTTP는 모든 IPv4 주소에서 허용하고, SSH는 지정된 공인 IPv4 주소 하나(/32)에서만 허용한다.
-- 인증 정보, 개인키, tfvars, state, plan 파일은 Git에 포함하지 않는다. 교육장 공인 IP를 공유하는 사용자는 SSH 연결을 시도할 수 있지만 개인키 없이 로그인할 수는 없다.
-- 이 구성은 단일 EC2와 HTTP를 이용한 실습용 환경이며, 운영 환경에서는 HTTPS, 가용성 및 추가 보안 대책을 고려해야 한다.
+### IAM과 Security Group
+
+| 구분 | IAM | Security Group |
+| --- | --- | --- |
+| 관리 대상 | AWS API 호출 권한 | EC2 네트워크 트래픽 |
+| 이번 설정 | 과제용 Role과 제한된 Policy | HTTP 및 SSH 인바운드, 외부 통신 |
+| 최소 권한 적용 | 필요한 EC2/VPC 작업 및 리소스 조건만 허용 | 필요한 포트와 출발지 IP만 허용 |
+
+과제용 `B3-1-Terraform-Role`에 `B3-1-Terraform-Policy`를 연결했다. AdministratorAccess를 부여하지 않고 서울 리전, 프로젝트 태그, t3.micro, IMDSv2 등의 조건을 적용했다. 실습에 무관한 S3/RDS 권한은 포함하지 않았다. EC2 생성 오류는 허용된 AMI 범위만 수정해 해결했다.
+
+### 보안 그룹 허용 및 차단 기준
+
+| 방향 | 프로토콜 / 포트 | 범위 | 결과 |
+| --- | --- | --- | --- |
+| 인바운드 | TCP 80 (HTTP) | `0.0.0.0/0` | 허용 |
+| 인바운드 | TCP 22 (SSH) | 지정 공인 IPv4/32 | 허용 |
+| 인바운드 | TCP 22 (SSH) | 그 외 IP | 차단 |
+| 인바운드 | 나머지 미허용 트래픽 | 모든 IP | 차단 |
+| 아웃바운드 | 전체 | `0.0.0.0/0` | 허용 |
+
+보안 그룹은 허용 규칙에 일치하지 않는 신규 인바운드 통신을 차단하는 상태 저장형 방화벽이다. 허용된 연결의 응답 트래픽은 자동으로 허용된다. HTTP는 공개 웹 페이지 접근을 위해 전체 IPv4 주소에 허용했다. 모든 포트나 SSH를 전체 공개하면 불필요한 접속 시도 및 공격에 노출되므로 SSH 소스를 `/32`로 제한하고 그 외 인바운드 포트는 열지 않았다. 지정 IP를 공유하는 환경에서는 개인키 인증도 필요하다. 아웃바운드는 패키지 설치 및 인터넷 통신 검증을 위해 허용했으며, 운영 환경에서는 필요에 따라 목적지와 포트 범위를 제한할 수 있다.
+
+### 리소스 추적
+
+과제 리소스 이름은 `b3-` 접두사를 사용한다. Terraform Provider의 `Project = B3-1-Terraform` 공통 태그와 Terraform 상태 파일을 이용해 과제용 리소스를 식별하고 추적했다. 태그는 지원되는 자원에 적용하고, 연결 관계처럼 별도 태그가 없는 대상은 상태 파일 및 리소스 ID로 추적한다.
+
+개인키, AWS 인증 정보, tfvars, state, plan 파일은 Git에 포함하지 않는다.
 
 ## 6. 실행 방법
 
@@ -164,7 +181,9 @@ b31_tf apply b3.tfplan
 b31_tf output -raw web_url
 ```
 
-출력된 주소를 브라우저에서 확인한다. 외부 HTTP 헤더도 확인한다. 아래 명령의 `EC2_PUBLIC_IP`는 재실습 시 생성된 서버의 공인 IP로 바꾼다.
+**선택 방식: (A) 브라우저 외부 접속.** 별도 헬스체크 API 없이 공개 웹 페이지를 통해 외부 접근 가능 여부를 직접 확인할 수 있으므로 A를 선택했다. EC2에 Nginx를 설치하고 퍼블릭 IPv4, IGW 라우팅, HTTP 80 인바운드 허용을 설정한 뒤 브라우저에서 `http://52.78.78.72`에 접속했다(실습 당시 주소). Nginx 기본 페이지의 `Welcome to nginx!` 표시를 확인했다. 방식 (B)의 `/health`는 택일 조건이므로 구현하지 않았다.
+
+외부 HTTP 헤더도 추가로 확인했다. 아래 명령의 `EC2_PUBLIC_IP`는 재실습 시 생성된 서버의 공인 IP로 바꾼다.
 
 ```bash
 curl -I http://EC2_PUBLIC_IP
@@ -180,7 +199,23 @@ curl -I https://www.google.com
 exit
 ```
 
-실습 결과: 브라우저에서 Nginx 기본 페이지가 표시됐으며 외부 HTTP 응답은 200 OK였다. SSH 접속, Nginx active (running), localhost 200 OK, 외부 HTTPS 요청의 HTTP/2 200을 확인했다.
+| 검증 경로 | 확인 결과 | 증빙 |
+| --- | --- | --- |
+| 외부 브라우저 → EC2 (선택 A) | Welcome to nginx! | [화면](docs/images/web-access.png) |
+| 외부 터미널 → EC2 HTTP | HTTP/1.1 200 OK | [응답](docs/images/http-response.png) |
+| 관리자 PC → EC2 SSH | Ubuntu 접속 성공 | [접속](docs/images/ssh-access.png) |
+| EC2 내부 서비스 상태 | active (running), enabled | [상태](docs/images/nginx-status.png) |
+| EC2 내부 → localhost HTTP | HTTP/1.1 200 OK | [응답](docs/images/localhost-response.png) |
+| EC2 → 외부 인터넷 HTTPS | HTTP/2 200 | [응답](docs/images/outbound-check.png) |
+
+### 외부 접속 장애 점검 순서
+
+아래는 실제 장애가 발생할 때 적용할 점검 절차이다. 이번 실습에서 의도적으로 네트워크 장애를 발생시킨 것은 아니다.
+
+1. 라우팅: 서브넷에 연결된 라우트 테이블과 `0.0.0.0/0 → IGW`, IGW의 VPC 연결을 확인한다.
+2. 보안: EC2에 연결된 보안 그룹의 HTTP 80 및 SSH 22 소스 규칙을 확인한다. 필요한 경우 네트워크 ACL도 확인한다.
+3. 주소: EC2 실행 상태, 퍼블릭 IPv4 할당 여부, 요청에 사용한 IP가 실제 서버 주소와 일치하는지 확인한다.
+4. 서버: SSH 접속 후 `systemctl status nginx`, `curl -I http://localhost`, `ss -lnt` 및 Nginx 로그를 확인한다. 내부 응답이 정상이면 외부 네트워크 구간을 우선 점검한다.
 
 ### 리소스 정리 (완료)
 
@@ -193,7 +228,7 @@ b31_tf apply b3-destroy.tfplan
 docker run --rm -v "$PWD:/work" -w /work hashicorp/terraform:1.13.5 state list
 ```
 
-실습에서 `Plan: 0 to add, 0 to change, 8 to destroy.` 및 `Apply complete! Resources: 0 added, 0 changed, 8 destroyed.`를 확인했다. `state list`는 빈 결과였으며, AWS 콘솔에서 EC2 종료 및 잔여 리소스 여부를 점검했다. 수동 생성한 과제용 IAM 역할 및 정책도 별도 삭제했다. 상세 내용은 [리소스 정리 체크리스트](docs/cleanup-checklist.md)를 참고한다. 결제 정보는 반영에 지연이 있을 수 있으므로 별도로 확인한다.
+실습에서 `Plan: 0 to add, 0 to change, 8 to destroy.` 및 `Apply complete! Resources: 0 added, 0 changed, 8 destroyed.`를 확인했다. `state list`는 빈 결과였으며, AWS 콘솔에서 EC2 종료 상태를 확인했다. EBS는 인스턴스 종료 시 삭제하도록 설정했으며 볼륨 목록에서 개별 삭제 여부를 최종 확인해야 한다. 수동 생성한 과제용 IAM 역할 및 정책도 별도 삭제했다. 상세 내용은 [리소스 정리 체크리스트](docs/cleanup-checklist.md)를 참고한다. 결제 정보는 반영에 지연이 있을 수 있으므로 별도로 확인한다.
 
 ## 7. 수행 체크리스트
 
@@ -216,11 +251,12 @@ docker run --rm -v "$PWD:/work" -w /work hashicorp/terraform:1.13.5 state list
 - [x] 외부 인터넷 연결 확인
 - [x] 브라우저 외부 접속 확인 및 캡처
 - [x] 트러블슈팅 1건 수행
-- [x] 리소스 삭제 및 잔여 리소스 확인
+- [x] Terraform 관리 리소스 삭제 및 빈 상태 확인
+- [ ] EBS 볼륨 목록 최종 확인 (별도 확인 결과 미기록)
 
 ### 제출물
 
-- [x] 아키텍처 다이어그램 (위 Mermaid 구성도)
+- [x] 아키텍처 다이어그램 ([PNG](docs/architecture.png))
 - [x] 외부 접속 URL 및 스크린샷
 - [x] 트러블슈팅 보고서 ([상세 내용](docs/troubleshooting.md))
 - [x] 리소스 정리 체크리스트 (삭제 후 결과 작성)
@@ -250,6 +286,4 @@ docker run --rm -v "$PWD:/work" -w /work hashicorp/terraform:1.13.5 state list
 | EC2 실행 상태 | [ec2.png](docs/images/ec2.png) |
 | Terraform 삭제 결과 | [terraform-destroy.png](docs/images/terraform-destroy.png) |
 | EC2 종료 확인 | [cleanup-ec2.png](docs/images/cleanup-ec2.png) |
-
-실습 당시 외부 접속 URL: `http://52.78.78.72` (2026-12-31 검증). 리소스를 삭제했으므로 현재 접속을 보장하지 않으며, 공인 IP는 다른 사용자에게 재할당될 수 있다.
-
+| Terraform 빈 상태 확인 | [terraform-state-empty.png](docs/images/terraform-state-empty.png) |
