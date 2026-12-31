@@ -26,44 +26,8 @@ AWS 계정 정보와 기존 로그인 역할 ARN을 대조하여 잘못 입력�
 
 ![IAM 역할 생성 성공](images/iam-role.png)
 
-## 2. Terraform Plan 중 IAM 역할 인증 오류
 
-### 현상 및 증거
-
-Terraform 코드의 validate는 성공했으나 plan 실행 시 AWS Provider 인증 단계에서 실패했다.
-
-```text
-Error: failed to load assume role ... of profile b3-login, <nil>
-```
-
-### 원인 분석
-
-AWS CLI에서 동일한 `b3-lab` 프로필로 `sts get-caller-identity`를 실행한 결과 과제용 역할로 인증되는 것을 확인했다. 따라서 IAM 역할 전환 자체는 동작했으며, Terraform AWS Provider가 로그인 프로필과 역할 프로필을 처리하는 구간으로 문제 범위를 좁혔다. SDK 내부의 정확한 실패 원인까지는 확인하지 못했다.
-
-### 조치
-
-`provider.tf`에서 `profile = "b3-lab"`을 제거했다. AWS CLI가 과제 역할의 임시 인증 정보를 획득하고 이를 Terraform 컨테이너의 환경변수로 전달하도록 변경했다.
-
-```bash
-b31_aws configure export-credentials --profile b3-lab --format env-no-export \
-  | docker run --rm --env-file /dev/stdin \
-      -v "$PWD:/work" \
-      -v "$HOME/.ssh/b3-tf.pem.pub:/keys/b3-tf.pub:ro" \
-      -w /work hashicorp/terraform:1.13.5 plan -out=b3.tfplan
-```
-
-장기 액세스 키를 별도로 생성하거나 과제 역할의 권한을 확대하지 않았다.
-
-### 검증
-
-```text
-Plan: 8 to add, 0 to change, 0 to destroy.
-Saved the plan to: b3.tfplan
-```
-
-계획 생성에 성공하여 Terraform이 과제 역할의 임시 인증 정보로 AWS에 접근할 수 있음을 확인했다. 이 사례의 오류 및 plan 결과는 실습 터미널 로그를 기반으로 기록했으며 별도의 화면 캡처는 등록하지 않았다.
-
-## 3. Terraform Apply 중 EC2 생성 권한 오류
+## 2. Terraform Apply 중 EC2 생성 권한 오류
 
 ### 현상 및 증거
 
